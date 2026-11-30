@@ -46,5 +46,15 @@ Quality and cover size are typed in, because Aurral settings have no dropdown ty
 
 - You need an active Tidal subscription. Hi-Res depends on your account and client ID (the built-in client doesn't get it); if Tidal doesn't deliver it, results are capped at `LOSSLESS`.
 - Tidal can revoke the built-in client at any time. If logins start failing, enter your own **Client ID**.
-- The plugin connects to `api.tidal.com`, `auth.tidal.com`, `login.tidal.com` and `resources.tidal.com`.
+- The plugin connects to `api.tidal.com`, `auth.tidal.com`, `login.tidal.com` and `resources.tidal.com`, and to `data.aurral.org` for ISRC lookups (see below).
 - The plugin asks for API access, which gives it an admin key to Aurral. It uses the key only to read your quality profile from Aurral's settings (when **Follow Aurral's quality profile** is on). That answer also holds other services' keys and passwords; the plugin keeps only the quality profile. **Test** shows which quality source is in use.
+
+## When Tidal credits a different artist
+
+Tidal and MusicBrainz sometimes credit the same recording differently, and Aurral then rejects every result.
+
+- If Tidal's spelling only differs by case or a trailing bracketed note (`Bad Meets Evil (Eminem & Royce)`), the plugin reports the requested spelling. A bracketed note only counts when the lengths agree too, since Tidal also writes same-named artists that way (`Nirvana (UK)`).
+- If no result has the requested title by the requested artist, the plugin checks results with that title by other artists. It reports one as the requested artist only with proof that it's the same recording: either its ISRC maps to the requested MusicBrainz recording at AurralBrainz (`data.aurral.org`, Aurral's MusicBrainz copy), or it's on the requested album at the same track and disc number, within 2 seconds. A title and length alone are never enough. Upgrades use only the ISRC proof.
+- Such a result names the requested artist first, then Tidal's names, in the search result and in the file's tags.
+- Each search sends at most one ISRC lookup, and at most 20 a minute. If AurralBrainz is slow or down, the plugin goes on without it. It always uses `data.aurral.org`, even when Aurral is set to another metadata server, because a plugin can't read that setting.
+- "Various Artists" requests are left as they are: Aurral matches them by each track's own artist.

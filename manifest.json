@@ -1,10 +1,10 @@
 {
   "id": "tidal",
   "name": "Tidal",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "api": 1,
   "description": "Downloads tracks and albums from your Tidal account in Hi-Res FLAC, FLAC or AAC 320, with tags, cover art and lyrics written into each file.",
-  "uses": ["api.tidal.com", "auth.tidal.com", "login.tidal.com", "resources.tidal.com", "Your Tidal account", "Aurral settings (quality profile)"],
+  "uses": ["api.tidal.com", "auth.tidal.com", "login.tidal.com", "resources.tidal.com", "data.aurral.org (ISRC lookups)", "Your Tidal account", "Aurral settings (quality profile)"],
   "settings": [
     { "key": "clientId", "label": "Client ID", "type": "text", "help": "Leave empty to use the built-in client (the one tiddl uses), which tops out at LOSSLESS. Enter your own Tidal API client ID for Hi-Res." },
     { "key": "clientSecret", "label": "Client secret", "type": "password", "help": "Only if your own Client ID has a secret. Leave empty otherwise." },

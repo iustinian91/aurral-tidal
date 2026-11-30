@@ -43,6 +43,8 @@ export const _resetCaches = () => {
   memo.clear();
   profileFailure = { at: 0, reason: "" };
   lastProfile = { url: "", profile: null };
+  brainzCalls = [];
+  brainzLoggedAt = 0;
 };
 
 // ---------------------------------------------------------------- utilities
@@ -966,6 +968,14 @@ async function* fetchInOrder(urls, signal) {
 
 const trackTitle = (t) => withVersion(t.title, t.version);
 
+/** ARTIST and ARTISTS: Tidal's, or with `requested` first and Tidal's spellings of it replaced by it. */
+function artistTags(track, requested) {
+  const tidal = (track.artists ?? []).map((a) => a.name).filter(Boolean);
+  if (!requested) return { artist: track.artist?.name || track.artists?.[0]?.name, artists: tidal };
+  const names = [requested, ...tidal.map((n) => asRequested(n, requested))];
+  return { artist: requested, artists: names.filter((n, i) => names.findIndex((m) => norm(m) === norm(n)) === i) };
+}
+
 /** `names` holds the requested track titles and album titles, so a request that has the soundtrack note keeps it. */
 function buildMeta(track, album, lyrics, mbids, names = {}, numbered = true) {
   const date = album.releaseDate || track.streamStartDate?.slice(0, 10) || null;
@@ -980,8 +990,9 @@ function buildMeta(track, album, lyrics, mbids, names = {}, numbered = true) {
     title,
     // The note and label TITLE drops, kept where Navidrome and Picard read them.
     subtitle: [noteOf(title) ? null : noteOf(full), title === kept ? null : labelOf(track)].filter(Boolean).join("; ") || null,
-    artist: track.artist?.name || track.artists?.[0]?.name,
-    artists: (track.artists ?? []).map((a) => a.name).filter(Boolean),
+    // A relabeled result (`names.artist`) puts the requested artist first, as its search result did, because
+    // Aurral checks these tags after download. Tidal's other names follow.
+    ...artistTags(track, names.artist),
     album: albumTitle && shownTitle(albumTitle, names.albums),
     albumArtist: album.artist?.name,
     // Songs go without: Aurral numbers them for the requested edition on import, and Tidal's position can contradict it.
@@ -1244,15 +1255,36 @@ const titleMatch = (t, title) => {
 /** True when both lengths are known and within 3 seconds of each other. */
 const lengthsAgree = (t, track) => !!(t.duration && track.durationMs) && Math.abs(t.duration * 1000 - track.durationMs) <= 3000;
 
+/**
+ * 2 when a Tidal artist name is one of `wanted` (normalized names), 1 when it is once Tidal's trailing bracketed
+ * note goes ("Bad Meets Evil (Eminem & Royce)"), else 0. Tidal also writes same-named artists that way ("Nirvana (UK)").
+ */
+const sameArtist = (name, wanted) =>
+  wanted.has(norm(name)) ? 2 : wanted.has(norm(String(name ?? "").replace(/\s*[([][^()[\]]*[)\]]\s*$/u, ""))) ? 1 : 0;
+
+const ALBUM_LENGTH_MS = 2000;
+/**
+ * True when a Tidal track sits on the requested album at the requested position, with the requested title and a
+ * length within 2 s. Proof of the recording when the artist credit differs and no ISRC settles it.
+ * Album titles like "Christmas" repeat across artists, so the position is required. A missing disc counts as disc 1.
+ */
+export function sameAlbumTrack(t, track) {
+  if (!titleMatch(t, track.title) || !track.album || !t.album?.title || !track.trackNumber) return false;
+  if (norm(shownTitle(t.album.title, [track.album])) !== norm(track.album)) return false;
+  if (t.trackNumber !== track.trackNumber || (t.volumeNumber ?? 1) !== (track.discNumber ?? 1)) return false;
+  return !!(t.duration && track.durationMs) && Math.abs(t.duration * 1000 - track.durationMs) <= ALBUM_LENGTH_MS;
+}
+
 /** True when a Tidal track is the requested recording, so the request's MusicBrainz IDs may be written into it. */
 export function matchesRequest(t, track) {
-  const artist = norm(track.artist);
+  const artist = new Set([norm(track.artist)].filter(Boolean));
   const how = titleMatch(t, track.title);
-  if (!artist || !how) return false;
-  if (![t.artist, ...(t.artists ?? [])].some((a) => a && norm(a.name) === artist)) return false;
+  if (!artist.size || !how) return false;
+  const by = Math.max(0, ...[t.artist, ...(t.artists ?? [])].map((a) => (a ? sameArtist(a.name, artist) : 0)));
+  if (!by) return false;
   const known = !!(t.duration && track.durationMs);
-  // A stripped title is only trusted when both lengths confirm it.
-  if (how === 1 && !known) return false;
+  // A stripped title or a bracket-noted artist is only trusted when both lengths confirm it.
+  if ((how === 1 || by === 1) && !known) return false;
   return !known || lengthsAgree(t, track);
 }
 
@@ -1264,6 +1296,50 @@ const artistNames = (s) => new Set([s, ...artistParts(s)].map(norm).filter(Boole
 /** Aurral repeats the same search across sources, upgrade passes and Manual Search. */
 const searchApi = (ctx, params, deadline) =>
   cached(`${scope(ctx)}|search|${new URLSearchParams(params)}`, SEARCH_TTL_MS, () => api(ctx, "/search", params, { deadline }));
+
+// AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
+// and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
+const BRAINZ = "https://data.aurral.org/v1";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.0";
+const BRAINZ_TIMEOUT_MS = 5000;
+const BRAINZ_TTL_MS = 60 * 60_000;
+const BRAINZ_PER_MINUTE = 20;
+const BRAINZ_LOG_MS = 5 * 60_000;
+let brainzCalls = [];
+let brainzLoggedAt = 0;
+
+/**
+ * MusicBrainz recording IDs for Tidal ISRCs, as a Map of ISRC → recording ID. One request, no retry.
+ * Any failure means no evidence: it's logged at most every 5 minutes and never cached, so the next search asks again.
+ */
+export async function recordingsFor(isrcs, deadline) {
+  const keys = [...new Set(isrcs.filter(Boolean).map((s) => String(s).toUpperCase()))].sort();
+  if (!keys.length) return new Map();
+  try {
+    return await cached(`brainz|${keys}`, BRAINZ_TTL_MS, async () => {
+      const left = deadline ? deadline - Date.now() : BRAINZ_TIMEOUT_MS;
+      if (left <= 0) throw new Error("no search time left");
+      const now = Date.now();
+      brainzCalls = brainzCalls.filter((at) => now - at < 60_000);
+      if (brainzCalls.length >= BRAINZ_PER_MINUTE) throw new Error(`more than ${BRAINZ_PER_MINUTE} lookups this minute`);
+      brainzCalls.push(now);
+      const url = `${BRAINZ}/ids?keys=${keys.map((k) => `isrc:${encodeURIComponent(k)}`).join(",")}`;
+      const res = await tfetch(url, { headers: { "user-agent": BRAINZ_UA, accept: "application/json" }, timeout: Math.min(BRAINZ_TIMEOUT_MS, left), retries: 0 });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const ids = (await res.json())?.ids ?? {};
+      return new Map(keys.flatMap((k) => (ids[`isrc:${k}`]?.recordingId ? [[k, ids[`isrc:${k}`].recordingId]] : [])));
+    });
+  } catch (e) {
+    if (Date.now() - brainzLoggedAt >= BRAINZ_LOG_MS) {
+      brainzLoggedAt = Date.now();
+      console.log(`[tidal] AurralBrainz ISRC lookup skipped: ${e.message}`);
+    }
+    return new Map();
+  }
+}
 
 /** The fields downloadTrack reads, carried in result.data so download needs no /tracks/{id} call. */
 const trackSnapshot = (t) => ({
@@ -1287,13 +1363,77 @@ const trackSnapshot = (t) => ({
   streamStartDate: t.streamStartDate,
 });
 
-/** Tidal's artists joined; a credit too long for Aurral puts the requested names first, so clipping keeps them. */
-function credit(t, wanted) {
-  const names = [...new Set((t.artists ?? []).map((a) => a?.name).filter(Boolean))];
+/**
+ * The requested spelling of a Tidal artist name that sameArtist matches ("AnOnYmOuS" → "[anonymous]"), else Tidal's.
+ * A match that drops a bracketed note counts only when `loose` (the lengths agree), since "Nirvana (UK)" is another band.
+ */
+const asRequested = (name, requested, loose = true) =>
+  [requested, ...artistParts(requested)].find((r) => r && sameArtist(name, new Set([norm(r)])) >= (loose ? 1 : 2)) ?? name;
+
+/**
+ * Tidal's artists joined, each requested one in the requested spelling.
+ * A credit too long for Aurral puts the requested names first, so clipping keeps them.
+ */
+function credit(t, wanted, requested, loose) {
+  const names = [...new Set((t.artists ?? []).map((a) => a?.name && asRequested(a.name, requested, loose)).filter(Boolean))];
   const all = names.join(", ");
-  if (all.length <= 500) return all || t.artist?.name || "";
+  if (all.length <= 500) return all || (t.artist?.name ? asRequested(t.artist.name, requested, loose) : "");
   const mine = (n) => wanted.has(norm(n));
   return [...names.filter(mine), ...names.filter((n) => !mine(n))].join(", ");
+}
+
+/**
+ * The bare-title query returns other artists' songs, so an exact title only counts when it's by the requested artist.
+ * 2 for a verbatim title, 1 for one that matches once the soundtrack note goes, so verbatim titles sort first.
+ * A bracket-noted artist ("Nirvana (UK)") counts only when the lengths agree too.
+ */
+const exactMatch = (t, track, wanted) => {
+  if (!wanted.size) return titleMatch(t, track.title);
+  const by = Math.max(0, ...[t.artist, ...(t.artists ?? [])].map((a) => (a ? sameArtist(a.name, wanted) : 0)));
+  return by === 2 || (by === 1 && lengthsAgree(t, track)) ? titleMatch(t, track.title) : 0;
+};
+
+const CANDIDATES_MAX = 10;
+const CANDIDATE_LENGTH_MS = 10_000;
+/**
+ * Results with the requested title by another artist, worth proving the same recording, best title first.
+ * Only when no result has the requested title by the requested artist. Never for "Various Artists",
+ * which Aurral matches by each track's own artist.
+ */
+export function candidates(items, track) {
+  const wanted = artistNames(track.artist);
+  if (!wanted.size || norm(track.artist) === "variousartists") return [];
+  if (items.some((t) => exactMatch(t, track, wanted))) return [];
+  const near = (t) => !(t.duration && track.durationMs) || Math.abs(t.duration * 1000 - track.durationMs) <= CANDIDATE_LENGTH_MS;
+  return items
+    .map((t) => [t, titleMatch(t, track.title)])
+    .filter(([t, how]) => how && near(t))
+    .sort((x, y) => y[1] - x[1])
+    .slice(0, CANDIDATES_MAX)
+    .map(([t]) => t);
+}
+
+/**
+ * Tidal track IDs proven to be the requested recording although Tidal credits another artist, each mapped to how:
+ * "by ISRC" (AurralBrainz names the request's recording) or "by album" (same album and position, never for upgrades,
+ * which Aurral doesn't review). Empty when a result already has the requested title and artist.
+ */
+async function proofs(items, track, upgrade, deadline) {
+  const proof = new Map();
+  const cands = candidates(items, track);
+  if (!cands.length) return proof;
+  const recordings = track.trackMbid ? await recordingsFor(cands.map((t) => t.isrc), deadline) : new Map();
+  for (const t of cands) {
+    if (track.trackMbid && t.isrc && recordings.get(String(t.isrc).toUpperCase()) === track.trackMbid) proof.set(t.id, "by ISRC");
+    else if (!upgrade && sameAlbumTrack(t, track)) proof.set(t.id, "by album");
+  }
+  return proof;
+}
+
+/** The requested artist, then Tidal's other names, for a result proven to be the requested recording. */
+function provenCredit(t, requested) {
+  const names = [requested, ...(t.artists ?? []).map((a) => a?.name), t.artist?.name].filter(Boolean);
+  return names.filter((n, i) => names.findIndex((m) => norm(m) === norm(n)) === i).join(", ");
 }
 
 async function searchTracks(input) {
@@ -1306,11 +1446,8 @@ async function searchTracks(input) {
   const queries = [[track.artist, track.title].filter(Boolean).join(" ")];
   if (track.artist && base && base !== track.title) queries.push(`${track.artist} ${base}`);
   if (track.artist && track.title) queries.push(track.title);
-  // The bare-title query returns other artists' songs, so an exact title only counts when it's by the requested artist.
   const wanted = artistNames(track.artist);
-  // 2 for a verbatim title, 1 for one that matches once the soundtrack note goes, so verbatim titles sort first.
-  const exact = (t) =>
-    !wanted.size || [t.artist, ...(t.artists ?? [])].some((a) => a && wanted.has(norm(a.name))) ? titleMatch(t, track.title) : 0;
+  const exact = (t) => exactMatch(t, track, wanted);
   const found = new Map();
   for (const query of queries) {
     if (!query.trim()) continue;
@@ -1318,27 +1455,41 @@ async function searchTracks(input) {
     for (const t of (r.tracks?.items ?? r.items ?? []).filter(playable)) if (!found.has(t.id)) found.set(t.id, t);
     if ([...found.values()].some(exact)) break;
   }
-  // Exact titles first, so the 50-result cap never drops one a later query found.
-  const items = [...found.values()].sort((x, y) => exact(y) - exact(x));
+  const proof = await proofs([...found.values()], track, upgrade, deadline);
+  // Exact titles first, so the 50-result cap never drops one a later query found. A proven result has neither
+  // title nor artist exact (proofs only looks when none does), so it goes first.
+  const items = [...found.values()].sort((x, y) => exact(y) - exact(x) || proof.has(y.id) - proof.has(x.id));
   const mbids = { trackMbid: track.trackMbid, artistMbid: track.artistMbid, releaseMbid: track.releaseMbid };
   const out = [];
   for (const t of items) {
     const tier = advertisedTier(t, plan.wanted, plan.hiresCapable);
     if (!tier) continue;
     if (upgrade && !upgrades(plan, tier.tier, upgrade.currentTier)) continue;
+    const proven = proof.has(t.id);
+    // Tidal spelled the requested artist differently ("Bad Meets Evil (Eminem & Royce)"), so the tags respell it too.
+    const loose = lengthsAgree(t, track);
+    const respelled = (t.artists ?? []).some((a) => a?.name && asRequested(a.name, track.artist, loose) !== a.name);
     out.push({
       id: String(t.id),
       title: clip(titleFor(t, [track.title], lengthsAgree(t, track))),
       // Aurral splits the credit on commas and matches any name, so a duet matches either artist.
-      artist: clip(credit(t, wanted)),
+      // A proven result names the requested artist first and keeps Tidal's names after it.
+      artist: clip(proven ? provenCredit(t, track.artist) : credit(t, wanted, track.artist, loose)),
       album: t.album?.title ? clip(shownTitle(t.album.title, [track.album])) : null,
       durationMs: t.duration ? t.duration * 1000 : null,
       format: tier.format,
       bitrate: tier.bitrate,
-      data: { trackId: t.id, albumId: t.album?.id ?? null, mbids: matchesRequest(t, track) ? mbids : null, track: t.album?.id ? trackSnapshot(t) : undefined },
+      data: {
+        trackId: t.id,
+        albumId: t.album?.id ?? null,
+        mbids: proven || matchesRequest(t, track) ? mbids : null,
+        track: t.album?.id ? trackSnapshot(t) : undefined,
+        ...((proven || respelled) && { artistAs: track.artist }),
+      },
     });
   }
-  logSearch("Track", `${track.artist} - ${track.title}`, upgrade, found.size, out, (r) => `${r.id} ${r.artist} - ${r.title} [${r.album}] ${r.durationMs / 1000}s`);
+  const by = (r) => (proof.has(r.data.trackId) ? ` (confirmed ${proof.get(r.data.trackId)})` : "");
+  logSearch("Track", `${track.artist} - ${track.title}`, upgrade, found.size, out, (r) => `${r.id} ${r.artist} - ${r.title} [${r.album}] ${r.durationMs / 1000}s${by(r)}`);
   return out.slice(0, 50);
 }
 
@@ -1354,7 +1505,7 @@ async function download(input) {
   const trackId = result.data?.trackId ?? result.id;
   const mbids = result.data?.mbids;
   return withDeadline(JOB_DEADLINE_MS, "Download took longer than 28 minutes", async (ac) => {
-    const names = { titles: [result.title], albums: [result.album] };
+    const names = { titles: [result.title], albums: [result.album], artist: result.data?.artistAs };
     const path = await downloadTrack(input, trackId, directory, (m, ext) => [`${safeName(`${m.artist} - ${m.title}`)}.${ext}`], { signal: ac.signal, mbids, track: result.data?.track, names, numbered: false });
     return { path };
   });
