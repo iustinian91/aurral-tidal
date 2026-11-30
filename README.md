@@ -8,6 +8,7 @@ A download source plugin for [Aurral](https://docs.aurral.org) that fetches trac
 
 - Hi-Res FLAC (up to 24-bit/192 kHz), FLAC (16-bit/44.1 kHz) or AAC 320
 - Track and album downloads, plus upgrades to a better quality
+- Downloads only the songs Aurral asks for from an album
 - Tags, cover art and lyrics written into each file
 - Falls back to the best quality a track has when it lacks the one you chose
 - Caches repeated requests and downloads stream segments in parallel

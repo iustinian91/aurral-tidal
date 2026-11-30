@@ -1,10 +1,10 @@
 // Aurral plugin: Tidal download source. Node built-ins + fetch only.
-import { open, readFile, writeFile, rename, rm, mkdir, readdir, stat } from "node:fs/promises";
+import { open, readFile, writeFile, rename, rm, mkdir, readdir, stat, copyFile } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const AUTH = "https://auth.tidal.com/v1/oauth2";
 const API = "https://api.tidal.com/v1";
@@ -1012,9 +1012,10 @@ let loggedHiresCap = false;
 
 /**
  * Downloads one track into `directory`. `nameOf(meta, ext)` returns path parts relative to it.
+ * `quality` asks for that quality and fails the track when Tidal sends less, since its name already promised it.
  * Returns the path relative to `directory`.
  */
-async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, track, names, numbered = true } = {}) {
+async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, track, names, numbered = true, quality } = {}) {
   const t0 = Date.now();
   track ??= await api(ctx, `/tracks/${trackId}`, {}, { signal });
   if (!track.allowStreaming || !track.streamReady) throw new Error(`"${track.title}" isn't available to stream`);
@@ -1022,7 +1023,7 @@ async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, t
   const max = trackMaxQuality(track);
   // No error when nothing wanted fits: an album downloads every track, and Aurral judges each file against its profile.
   const capped = max === "HI_RES_LOSSLESS" && auth.hiresCapable === false ? "LOSSLESS" : max;
-  const requested = pickQuality((await qualityPlan(ctx)).wanted, max, auth.hiresCapable) ?? capped;
+  const requested = quality ?? pickQuality((await qualityPlan(ctx)).wanted, max, auth.hiresCapable) ?? capped;
 
   const pb = await api(ctx, `/tracks/${track.id}/playbackinfopostpaywall`, { audioquality: requested, playbackmode: "STREAM", assetpresentation: "FULL" }, { signal });
   const delivered = pb.audioQuality;
@@ -1031,6 +1032,7 @@ async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, t
     if (!loggedHiresCap) console.log(`[tidal] Tidal delivered ${delivered} for a hi-res track; this account or client ID isn't entitled to hi-res, so results are now capped at LOSSLESS`);
     loggedHiresCap = true;
   }
+  if (quality && RANK[delivered] != null && RANK[delivered] < RANK[quality]) throw new Error(`Tidal sent ${delivered} instead of ${quality}`);
 
   const [lyrics, cover] = await Promise.all([getLyrics(ctx, track.id), getCover(ctx, album)]);
   const meta = buildMeta(track, album, lyrics, mbids, names, numbered);
@@ -1111,10 +1113,6 @@ async function withDeadline(ms, message, fn) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function clearDirectory(directory) {
-  for (const name of await readdir(directory).catch(() => [])) await rm(join(directory, name), { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------- download source
@@ -1302,7 +1300,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.2";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.0";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
@@ -1567,44 +1565,268 @@ async function albumTracks(ctx, albumId, signal) {
   }
 }
 
-async function downloadAlbum(input) {
-  const { result, directory } = input;
-  const albumId = result.data?.albumId ?? result.id;
-  const pad = (n) => String(n ?? 0).padStart(2, "0");
-  const names = { titles: (input.album?.tracks ?? []).map((t) => t.title), albums: [input.album?.title] };
+// ---------------------------------------------------------------- pending albums (files support)
+//
+// downloadAlbum only reads the track list and answers { pending }. Aurral lists the files, keeps the ones it wants,
+// and polls status every 15 s; only kept tracks are downloaded, into dataFolder/pending/<id>/files. Every call has
+// 60 s, so no call waits on a download. State lives on disk because the process stops after 5 idle minutes.
+
+const PENDING_STALE_MS = 24 * 3600_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Aurral reads a file's quality from its name: .flac alone is FLAC standard. The tag goes before the number,
+// where Aurral's listing parser drops it, because inside the title it would stop the title from pairing.
+const FILE_TIER = {
+  HI_RES_LOSSLESS: { ext: "flac", tag: "[24-bit FLAC] - " },
+  LOSSLESS: { ext: "flac", tag: "" },
+  HIGH: { ext: "m4a", tag: "[AAC 320] - " },
+  LOW: { ext: "m4a", tag: "" },
+};
+const LOW_BITRATE = 96;
+
+const pendingRoot = (ctx) => join(ctx.dataFolder, "pending");
+function pendingDir(ctx, id) {
+  if (!UUID.test(String(id))) throw new Error("Not a Tidal pending download ID");
+  return safeJoin(pendingRoot(ctx), String(id));
+}
+const stateFile = (ctx, id) => join(pendingDir(ctx, id), "state.json");
+const stagingDir = (ctx, id) => join(pendingDir(ctx, id), "files");
+const unknownPending = () => new Error("Tidal has no pending download with this ID (it may have been removed after a day untouched)");
+
+// Background downloads by ID: { ac, promise }. Only this process runs them; after a restart status resumes them.
+const running = new Map();
+// Errors a background run couldn't write to its state file.
+const runErrors = new Map();
+// One state change at a time per ID.
+const locks = new Map();
+
+function withLock(id, fn) {
+  const prev = locks.get(id) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.catch(() => {});
+  locks.set(id, tail);
+  tail.then(() => locks.get(id) === tail && locks.delete(id));
+  return next;
+}
+
+async function readState(ctx, id) {
   try {
-    await withDeadline(JOB_DEADLINE_MS, "Album took longer than 28 minutes", async (ac) => {
-      const tracks = (await albumTracks(input, albumId, ac.signal)).filter(playable);
-      if (!tracks.length) throw new Error("This album has no tracks available to stream");
-      let next = 0;
-      let failure = null;
-      const worker = async () => {
-        while (!failure && next < tracks.length) {
-          const t = tracks[next++];
-          try {
-            await downloadTrack(input, t.id, directory, (m, ext) => [`Disc ${m.discNumber || 1}`, `${pad(m.trackNumber)} - ${safeName(m.title)}.${ext}`], {
-              signal: ac.signal,
-              track: t,
-              names,
-            });
-          } catch (e) {
-            if (!failure) {
-              failure = ac.signal.aborted && ac.signal.reason?.deadline ? ac.signal.reason : new Error(`Couldn't download "${pad(t.trackNumber)} - ${trackTitle(t)}": ${e.message}`);
-              ac.abort(failure);
-            }
-          }
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(ALBUM_CONCURRENCY, tracks.length) }, worker));
-      if (failure) throw failure;
-    });
+    return JSON.parse(await readFile(stateFile(ctx, id), "utf8"));
   } catch (e) {
-    await clearDirectory(directory);
+    if (e.code === "ENOENT") return null;
     throw e;
   }
 }
 
+async function writeState(ctx, id, state) {
+  const file = stateFile(ctx, id);
+  await mkdir(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  await writeFile(tmp, JSON.stringify({ ...state, touchedAt: Date.now() }));
+  await rename(tmp, file);
+}
+
+const exists = (p) => stat(p).then(() => true, () => false);
+
+/** Removes pending albums untouched for a day, except those downloading in this process. Never throws. */
+async function sweep(ctx) {
+  for (const id of await readdir(pendingRoot(ctx)).catch(() => [])) {
+    if (!UUID.test(id) || running.has(id)) continue;
+    await withLock(id, async () => {
+      const s = await readState(ctx, id).catch(() => null);
+      if (running.has(id) || (s && Date.now() - (s.touchedAt ?? 0) < PENDING_STALE_MS)) return;
+      if (!s) {
+        // A folder with no state is left from a crash; only remove it once it's old too.
+        const { mtimeMs } = await stat(pendingDir(ctx, id)).catch(() => ({ mtimeMs: Date.now() }));
+        if (Date.now() - mtimeMs < PENDING_STALE_MS) return;
+      }
+      await rm(pendingDir(ctx, id), { recursive: true, force: true });
+    }).catch(() => {});
+  }
+}
+
+async function downloadAlbum(input) {
+  const { result } = input;
+  const albumId = result.data?.albumId ?? result.id;
+  await sweep(input);
+  const [tracks, album, plan, auth] = await Promise.all([albumTracks(input, albumId), getAlbum(input, albumId), qualityPlan(input), loadAuth(input)]);
+  const list = tracks.filter(playable);
+  if (!list.length) throw new Error("This album has no tracks available to stream");
+  const names = { titles: (input.album?.tracks ?? []).map((t) => t.title), albums: [input.album?.title] };
+  // A compilation's files name their own artist, which Aurral reads for a compilation only.
+  const va = norm(input.album?.artist) === "variousartists";
+  const pad = (n) => String(n ?? 0).padStart(2, "0");
+  const files = list.map((t) => {
+    const max = trackMaxQuality(t);
+    const capped = max === "HI_RES_LOSSLESS" && auth.hiresCapable === false ? "LOSSLESS" : max;
+    const quality = pickQuality(plan.wanted, max, auth.hiresCapable) ?? capped;
+    const { ext, tag } = FILE_TIER[quality];
+    // The same metadata and safeName the download writes, so the listed name is what arrives.
+    const m = buildMeta(t, album, null, null, names);
+    const by = va ? `${(m.artists?.length ? m.artists : [m.artist]).join(", ")} - ` : "";
+    // One safeName over the whole name keeps it, with .part.raw, under the disk's 255-byte limit.
+    const path = [safeName(`${m.albumArtist || m.artist || ""} - ${m.album ?? ""}`), `Disc ${m.discNumber || 1}`, `${safeName(`${tag}${pad(m.trackNumber)} - ${by}${m.title}`)}.${ext}`].join("/");
+    const kbps = TIER_INFO[quality]?.bitrate ?? LOW_BITRATE;
+    return { path, trackId: t.id, quality, ext, label: `${pad(t.trackNumber)} - ${trackTitle(t)}`, size: Math.max(1, Math.round(((t.duration || 1) * kbps * 1000) / 8)), track: trackSnapshot(t) };
+  });
+  const id = randomUUID();
+  const label = `${album.artist?.name ?? ""} - ${album.title ?? ""}`;
+  await writeState(input, id, { albumId, label, names, files, kept: null, error: null, createdAt: Date.now() });
+  return { pending: id };
+}
+
+async function listFiles(input) {
+  pendingDir(input, input.id);
+  await sweep(input);
+  const s = await readState(input, input.id);
+  return s ? s.files.map(({ path, size }) => ({ path, size })) : null;
+}
+
+async function keepFiles(input) {
+  const { id } = input;
+  pendingDir(input, id);
+  await sweep(input);
+  await withLock(id, async () => {
+    const s = await readState(input, id);
+    if (!s) throw unknownPending();
+    if (s.kept) return;
+    // The paths are looked up in the saved list, never matched again by name.
+    const listed = new Set(s.files.map((f) => f.path));
+    const kept = [...new Set(input.paths ?? [])].filter((p) => listed.has(p));
+    if (!kept.length) throw new Error("None of the kept files belong to this Tidal album");
+    await writeState(input, id, { ...s, kept });
+    console.log(`[tidal] Album "${s.label}": kept ${kept.length} of ${s.files.length}`);
+  });
+  start(input, id);
+}
+
+/** Starts the kept tracks that aren't staged yet, in the background, once per ID. */
+function start(ctx, id) {
+  if (running.has(id)) return;
+  const ac = new AbortController();
+  const promise = run(ctx, id, ac)
+    .catch(async (e) => {
+      if (ac.signal.aborted && ac.signal.reason?.discarded) return;
+      // Every failure goes to the state file for status to throw; nothing may reach unhandledRejection.
+      try {
+        await withLock(id, async () => {
+          const s = await readState(ctx, id);
+          if (s) await writeState(ctx, id, { ...s, error: e.message });
+        });
+      } catch (w) {
+        runErrors.set(id, e.message);
+        console.log(`[tidal] Couldn't save a failed album download (${w.message}): ${e.message}`);
+      }
+    })
+    .finally(() => running.get(id)?.promise === promise && running.delete(id));
+  running.set(id, { ac, promise });
+}
+
+async function removeParts(dir) {
+  for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) await removeParts(p);
+    else if (/\.part(?:\.raw)?$/.test(e.name)) await rm(p, { force: true });
+  }
+}
+
+async function run(ctx, id, ac) {
+  const s = await readState(ctx, id);
+  if (!s?.kept) return;
+  const staging = stagingDir(ctx, id);
+  await removeParts(staging);
+  const byPath = new Map(s.files.map((f) => [f.path, f]));
+  const todo = [];
+  for (const p of s.kept) if (!(await exists(safeJoin(staging, ...p.split("/"))))) todo.push(byPath.get(p));
+  const deadline = Object.assign(new Error("Album took longer than 28 minutes"), { deadline: true });
+  const timer = setTimeout(() => ac.abort(deadline), JOB_DEADLINE_MS);
+  try {
+    let next = 0;
+    let failure = null;
+    const worker = async () => {
+      while (!failure && next < todo.length) {
+        const f = todo[next++];
+        try {
+          const nameOf = (_m, ext) => {
+            if (ext !== f.ext) throw new Error(`Tidal sent .${ext} where .${f.ext} was listed`);
+            return f.path.split("/");
+          };
+          await downloadTrack(ctx, f.trackId, staging, nameOf, { signal: ac.signal, track: f.track, names: s.names, quality: f.quality });
+        } catch (e) {
+          if (!failure) {
+            failure = ac.signal.aborted ? ac.signal.reason : new Error(`Couldn't download "${f.label}": ${e.message}`);
+            if (!ac.signal.aborted) ac.abort(failure);
+          }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ALBUM_CONCURRENCY, todo.length) }, worker));
+    if (failure) throw failure;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Moves a file, copying when it crosses disks. */
+async function move(from, to) {
+  await mkdir(dirname(to), { recursive: true });
+  try {
+    await rename(from, to);
+  } catch (e) {
+    if (e.code !== "EXDEV") throw e;
+    await copyFile(from, `${to}.part`);
+    await rename(`${to}.part`, to);
+    await rm(from, { force: true });
+  }
+}
+
+async function status(input) {
+  const { id, directory } = input;
+  pendingDir(input, id);
+  await sweep(input);
+  return withLock(id, async () => {
+    const s = await readState(input, id);
+    const error = s?.error ?? runErrors.get(id);
+    if (error) {
+      runErrors.delete(id);
+      await rm(pendingDir(input, id), { recursive: true, force: true });
+      throw new Error(error);
+    }
+    if (!s) throw unknownPending();
+    await writeState(input, id, s);
+    if (!s.kept || running.has(id)) return { done: false };
+    // A track is done once staged, or already handed over by an earlier status that stopped midway.
+    const staging = stagingDir(input, id);
+    const at = (dir, p) => safeJoin(dir, ...p.split("/"));
+    for (const p of s.kept) {
+      if (!(await exists(at(staging, p))) && !(await exists(at(directory, p)))) {
+        start(input, id);
+        return { done: false };
+      }
+    }
+    for (const p of s.kept) if (await exists(at(staging, p))) await move(at(staging, p), at(directory, p));
+    await rm(staging, { recursive: true, force: true });
+    await rm(stateFile(input, id), { force: true });
+    await rm(pendingDir(input, id), { recursive: true, force: true });
+    return { done: true };
+  });
+}
+
+async function discard(input) {
+  const { id } = input;
+  if (!UUID.test(String(id))) return;
+  const job = running.get(id);
+  if (job) {
+    job.ac.abort(Object.assign(new Error("Discarded"), { discarded: true }));
+    await job.promise;
+  }
+  runErrors.delete(id);
+  await withLock(id, () => rm(pendingDir(input, id), { recursive: true, force: true }));
+}
+
+/** For tests: the background download of a pending album, if one is running. */
+export const _pendingWork = (id) => running.get(id)?.promise;
+
 export default {
   test,
-  downloadSource: { search: searchTracks, download, searchAlbum, downloadAlbum },
+  downloadSource: { search: searchTracks, download, searchAlbum, downloadAlbum, listFiles, keepFiles, status, discard },
 };
