@@ -1264,15 +1264,17 @@ const sameArtist = (name, wanted) =>
 
 const ALBUM_LENGTH_MS = 2000;
 /**
- * True when a Tidal track sits on the requested album at the requested position, with the requested title and a
- * length within 2 s. Proof of the recording when the artist credit differs and no ISRC settles it.
- * Album titles like "Christmas" repeat across artists, so the position is required. A missing disc counts as disc 1.
+ * True when a Tidal track sits on the requested album at the requested position, with the requested title and,
+ * when MusicBrainz knows the length, a length within 2 s. Proof of the recording when the artist credit differs and
+ * no ISRC settles it. Album titles like "Christmas" repeat across artists, so the position is always required.
+ * With no requested length, album and position alone count, as Aurral's own matcher accepts. A missing disc is disc 1.
  */
 export function sameAlbumTrack(t, track) {
   if (!titleMatch(t, track.title) || !track.album || !t.album?.title || !track.trackNumber) return false;
   if (norm(shownTitle(t.album.title, [track.album])) !== norm(track.album)) return false;
   if (t.trackNumber !== track.trackNumber || (t.volumeNumber ?? 1) !== (track.discNumber ?? 1)) return false;
-  return !!(t.duration && track.durationMs) && Math.abs(t.duration * 1000 - track.durationMs) <= ALBUM_LENGTH_MS;
+  if (!track.durationMs) return true;
+  return !!t.duration && Math.abs(t.duration * 1000 - track.durationMs) <= ALBUM_LENGTH_MS;
 }
 
 /** True when a Tidal track is the requested recording, so the request's MusicBrainz IDs may be written into it. */
@@ -1300,7 +1302,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.0";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.1";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
