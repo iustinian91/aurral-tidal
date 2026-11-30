@@ -1302,7 +1302,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.1";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.2.2";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
@@ -1516,13 +1516,16 @@ async function download(input) {
 async function searchAlbum(input) {
   const { album, upgrade } = input;
   const plan = await qualityPlan(input);
-  const query = [album.artist, album.title].filter(Boolean).join(" ").trim();
+  // Tidal credits a compilation to its own name ("Grand Theft Auto VI"), and "Various Artists" in the query buries it
+  // under other artists' albums, so a Various Artists album is searched by title and kept only when the title matches.
+  const va = norm(album.artist) === "variousartists";
+  const query = (va ? [album.title] : [album.artist, album.title]).filter(Boolean).join(" ").trim();
   if (!query) return [];
   // Aurral tries the first albums as listed without matching them, so drop other artists' karaoke and tribute albums,
   // and put albums with the requested title first.
   const wanted = artistNames(album.artist);
-  const byArtist = (a) => !wanted.size || [a.artist, ...(a.artists ?? [])].some((x) => x && wanted.has(norm(x.name)));
   const titled = (a) => !!album.title && norm(shownTitle(a.title, [album.title])) === norm(album.title);
+  const byArtist = (a) => (va ? titled(a) : !wanted.size || [a.artist, ...(a.artists ?? [])].some((x) => x && wanted.has(norm(x.name))));
   // Tidal can miss the album for a joined artist ("Timbaland Presents OneRepublic"), so retry with each name on its own.
   const parts = artistParts(album.artist);
   const queries = [query, ...(album.title && parts.length > 1 ? parts.map((p) => `${p} ${album.title}`) : [])];
