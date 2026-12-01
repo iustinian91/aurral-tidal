@@ -1225,19 +1225,20 @@ const withVersion = (title, v) =>
   !v || [...String(title ?? "").matchAll(/[([]([^()[\]]*)[)\]]/g)].some((m) => norm(m[1]) === norm(v)) ? title : `${title} (${v})`;
 
 // Tidal's label for the standard cut ("Album Version (Explicit)"), which MusicBrainz leaves off.
+// "Single Version" too: Tidal's only Life At Best has "Crazy Girl (Single Version)" as track 2.
 // Clean, Radio Edit, Live, Remix, Remastered and any other version never match.
-const LABEL = /^(?:(?:album|lp|original) version(?: edit)?(?: \(explicit\))?|explicit)$/i;
+const LABEL = /^(?:(?:album|lp|original|single) version(?: edit)?(?: \(explicit\))?|explicit)$/i;
 const labelOf = (t) => (LABEL.test(String(t.version ?? "").trim()) ? t.version.trim() : null);
 /** Tidal's title with its version, unless that version is only the standard-cut label. */
 const plainTitle = (t) => withVersion(t.title, labelOf(t) ? null : t.version);
 /**
  * The title to show and tag: Tidal's, without the soundtrack note and the standard-cut label.
- * An "Edit" label may name a shorter cut, so it only goes when `editOk` (lengths agree, or the request names the bare title).
+ * An "Edit" or "Single" label may name another cut, so it only goes when `editOk` (lengths agree, or the request names the bare title).
  */
 function titleFor(t, requested = [], editOk = false) {
   const full = trackTitle(t);
   const label = labelOf(t);
-  if (!label || requested.some((r) => norm(r) === norm(full)) || (/\bedit\b/i.test(label) && !editOk)) return shownTitle(full, requested);
+  if (!label || requested.some((r) => norm(r) === norm(full)) || (/\b(?:edit|single)\b/i.test(label) && !editOk)) return shownTitle(full, requested);
   return shownTitle(plainTitle(t), requested);
 }
 
@@ -1300,7 +1301,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.0";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.1";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
