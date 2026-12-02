@@ -984,7 +984,8 @@ function buildMeta(track, album, lyrics, mbids, names = {}, numbered = true) {
   const requested = names.titles ?? [];
   // A song's requested title is the one its search chose, so an Edit label goes when that title left it off.
   const editOk = requested.some((r) => norm(r) === norm(shownTitle(plainTitle(track), requested)));
-  const title = titleFor(track, requested, editOk);
+  // A result proven by ISRC under another title (`names.title`) is tagged with the requested title, which Aurral checks.
+  const title = names.title || titleFor(track, requested, editOk);
   const kept = shownTitle(full, requested);
   return {
     title,
@@ -1301,7 +1302,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.1";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.2";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
@@ -1395,21 +1396,25 @@ const exactMatch = (t, track, wanted) => {
 };
 
 const CANDIDATES_MAX = 10;
+// Aurral's own limit for an exact title and artist: more than 10 s off is rejected.
 const CANDIDATE_LENGTH_MS = 10_000;
 /**
  * Results with the requested title by another artist, worth proving the same recording, best title first.
- * Only when no result has the requested title by the requested artist. Never for "Various Artists",
- * which Aurral matches by each track's own artist.
+ * Only when no result has the requested title by the requested artist at a length Aurral would accept.
+ * Never for "Various Artists", which Aurral matches by each track's own artist.
+ * `anyTitle` (for ISRC proof, which doesn't need the title) also keeps other titles of a known length within 10 s,
+ * after the title matches, closest length first.
  */
-export function candidates(items, track) {
+export function candidates(items, track, { anyTitle = false } = {}) {
   const wanted = artistNames(track.artist);
   if (!wanted.size || norm(track.artist) === "variousartists") return [];
-  if (items.some((t) => exactMatch(t, track, wanted))) return [];
-  const near = (t) => !(t.duration && track.durationMs) || Math.abs(t.duration * 1000 - track.durationMs) <= CANDIDATE_LENGTH_MS;
+  const off = (t) => (t.duration && track.durationMs ? Math.abs(t.duration * 1000 - track.durationMs) : null);
+  const near = (t) => off(t) === null || off(t) <= CANDIDATE_LENGTH_MS;
+  if (items.some((t) => exactMatch(t, track, wanted) && near(t))) return [];
   return items
     .map((t) => [t, titleMatch(t, track.title)])
-    .filter(([t, how]) => how && near(t))
-    .sort((x, y) => y[1] - x[1])
+    .filter(([t, how]) => (how ? near(t) : anyTitle && off(t) !== null && near(t)))
+    .sort((x, y) => y[1] - x[1] || (off(x[0]) ?? 0) - (off(y[0]) ?? 0))
     .slice(0, CANDIDATES_MAX)
     .map(([t]) => t);
 }
@@ -1421,7 +1426,8 @@ export function candidates(items, track) {
  */
 async function proofs(items, track, upgrade, deadline) {
   const proof = new Map();
-  const cands = candidates(items, track);
+  // An ISRC proves the recording whatever Tidal titles it; the album proof still needs the title (sameAlbumTrack).
+  const cands = candidates(items, track, { anyTitle: !!track.trackMbid });
   if (!cands.length) return proof;
   const recordings = track.trackMbid ? await recordingsFor(cands.map((t) => t.isrc), deadline) : new Map();
   for (const t of cands) {
@@ -1457,9 +1463,8 @@ async function searchTracks(input) {
     if ([...found.values()].some(exact)) break;
   }
   const proof = await proofs([...found.values()], track, upgrade, deadline);
-  // Exact titles first, so the 50-result cap never drops one a later query found. A proven result has neither
-  // title nor artist exact (proofs only looks when none does), so it goes first.
-  const items = [...found.values()].sort((x, y) => exact(y) - exact(x) || proof.has(y.id) - proof.has(x.id));
+  // A proven result first, then exact titles, so the 50-result cap never drops one a later query found.
+  const items = [...found.values()].sort((x, y) => proof.has(y.id) - proof.has(x.id) || exact(y) - exact(x));
   const mbids = { trackMbid: track.trackMbid, artistMbid: track.artistMbid, releaseMbid: track.releaseMbid };
   const out = [];
   for (const t of items) {
@@ -1470,9 +1475,12 @@ async function searchTracks(input) {
     // Tidal spelled the requested artist differently ("Bad Meets Evil (Eminem & Royce)"), so the tags respell it too.
     const loose = lengthsAgree(t, track);
     const respelled = (t.artists ?? []).some((a) => a?.name && asRequested(a.name, track.artist, loose) !== a.name);
+    // Proven by ISRC under another title ("My Heart Will Go On (Love Theme…)" for "Titanic (1997): My Heart Will Go On"):
+    // Aurral rejects a different title, so the result and its tags carry the requested one.
+    const retitled = proven && !titleMatch(t, track.title);
     out.push({
       id: String(t.id),
-      title: clip(titleFor(t, [track.title], lengthsAgree(t, track))),
+      title: clip(retitled ? track.title : titleFor(t, [track.title], lengthsAgree(t, track))),
       // Aurral splits the credit on commas and matches any name, so a duet matches either artist.
       // A proven result names the requested artist first and keeps Tidal's names after it.
       artist: clip(proven ? provenCredit(t, track.artist) : credit(t, wanted, track.artist, loose)),
@@ -1486,6 +1494,7 @@ async function searchTracks(input) {
         mbids: proven || matchesRequest(t, track) ? mbids : null,
         track: t.album?.id ? trackSnapshot(t) : undefined,
         ...((proven || respelled) && { artistAs: track.artist }),
+        ...(retitled && { titleAs: track.title }),
       },
     });
   }
@@ -1506,7 +1515,7 @@ async function download(input) {
   const trackId = result.data?.trackId ?? result.id;
   const mbids = result.data?.mbids;
   return withDeadline(JOB_DEADLINE_MS, "Download took longer than 28 minutes", async (ac) => {
-    const names = { titles: [result.title], albums: [result.album], artist: result.data?.artistAs };
+    const names = { titles: [result.title], albums: [result.album], artist: result.data?.artistAs, title: result.data?.titleAs };
     const path = await downloadTrack(input, trackId, directory, (m, ext) => [`${safeName(`${m.artist} - ${m.title}`)}.${ext}`], { signal: ac.signal, mbids, track: result.data?.track, names, numbered: false });
     return { path };
   });
