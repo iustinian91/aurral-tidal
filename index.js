@@ -22,7 +22,7 @@ const CACHE_TTL_MS = 10 * 60_000;
 const SEARCH_TTL_MS = 5 * 60_000;
 const CACHE_MAX = 200;
 
-export const _config = { baseDelayMs: 1000 };
+export const _config = { baseDelayMs: 1000, streamIdleMs: STREAM_IDLE_MS };
 
 // The process lives until 5 idle minutes, so this saves repeat requests within a burst of jobs.
 const memo = new Map();
@@ -442,6 +442,10 @@ export const profileWanted = (profile) =>
 export const pickQuality = (wanted, max, hiresCapable) =>
   wanted.find((q) => RANK[q] <= RANK[max] && !(q === "HI_RES_LOSSLESS" && hiresCapable === false)) ?? null;
 
+/** pickQuality, else the best the item has (hi-res capped at LOSSLESS when the account lacks it). */
+const qualityOrBest = (wanted, max, hiresCapable) =>
+  pickQuality(wanted, max, hiresCapable) ?? (max === "HI_RES_LOSSLESS" && hiresCapable === false ? "LOSSLESS" : max);
+
 /** Port of Aurral's isQualityUpgrade (qualityProfileModel.ts); update together. */
 export function isUpgrade(tier, currentTier, profile) {
   const { order, enabled, cutoff } = profile;
@@ -856,14 +860,15 @@ export function readMp4Tags(buf) {
 
 // ---------------------------------------------------------------- downloads
 
+/** tfetch already retries connection errors, 429 and 5xx; this loop only refetches a body that broke mid-read. */
 async function fetchBuffer(url, signal, timeout = SEGMENT_TIMEOUT_MS) {
   for (let attempt = 0; ; attempt++) {
+    const res = await tfetch(url, { signal, timeout });
+    if (!res.ok) throw Object.assign(new Error(`${hostOf(url)} answered ${res.status}`), { status: res.status });
     try {
-      const res = await tfetch(url, { signal, timeout });
-      if (!res.ok) throw Object.assign(new Error(`${hostOf(url)} answered ${res.status}`), { status: res.status });
       return Buffer.from(await res.arrayBuffer());
     } catch (e) {
-      if (signal?.aborted || e.status || attempt >= 2) throw signal?.reason ?? e;
+      if (signal?.aborted || attempt >= 2) throw signal?.reason ?? e;
       await sleep(_config.baseDelayMs * 2 ** attempt, signal);
     }
   }
@@ -875,7 +880,7 @@ async function streamToFile(url, file, signal) {
     let timer;
     const bump = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => idle.abort(new Error("The Tidal stream stalled for 60 seconds")), STREAM_IDLE_MS);
+      timer = setTimeout(() => idle.abort(new Error("The Tidal stream stalled for 60 seconds")), _config.streamIdleMs);
     };
     const sig = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
     bump();
@@ -1023,8 +1028,7 @@ async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, t
   const [album, auth] = await Promise.all([getAlbum(ctx, track.album.id), loadAuth(ctx)]);
   const max = trackMaxQuality(track);
   // No error when nothing wanted fits: an album downloads every track, and Aurral judges each file against its profile.
-  const capped = max === "HI_RES_LOSSLESS" && auth.hiresCapable === false ? "LOSSLESS" : max;
-  const requested = quality ?? pickQuality((await qualityPlan(ctx)).wanted, max, auth.hiresCapable) ?? capped;
+  const requested = quality ?? qualityOrBest((await qualityPlan(ctx)).wanted, max, auth.hiresCapable);
 
   const pb = await api(ctx, `/tracks/${track.id}/playbackinfopostpaywall`, { audioquality: requested, playbackmode: "STREAM", assetpresentation: "FULL" }, { signal });
   const delivered = pb.audioQuality;
@@ -1063,7 +1067,9 @@ async function downloadTrack(ctx, trackId, directory, nameOf, { signal, mbids, t
         await retagFlacFile(raw(), part, tags, cover, coverSize);
       } else {
         await target("m4a");
-        await writeFile(part, writeMp4Tags(await fetchBuffer(url, signal, STREAM_TOTAL_MS), meta, cover));
+        // Streamed to disk first so a stalled CDN trips the idle timer instead of waiting out STREAM_TOTAL_MS.
+        await streamToFile(url, raw(), signal);
+        await writeFile(part, writeMp4Tags(await readFile(raw()), meta, cover));
       }
     } else if (pb.manifestMimeType === "application/dash+xml") {
       const mpd = parseMpd(manifest);
@@ -1302,7 +1308,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.3";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.4";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
@@ -1658,7 +1664,7 @@ async function downloadAlbum(input) {
   const { result } = input;
   const albumId = result.data?.albumId ?? result.id;
   await sweep(input);
-  const [tracks, album, plan, auth] = await Promise.all([albumTracks(input, albumId), getAlbum(input, albumId), qualityPlan(input), loadAuth(input)]);
+  const [tracks, album, plan] = await Promise.all([albumTracks(input, albumId), getAlbum(input, albumId), qualityPlan(input)]);
   const list = tracks.filter(playable);
   if (!list.length) throw new Error("This album has no tracks available to stream");
   const names = { titles: (input.album?.tracks ?? []).map((t) => t.title), albums: [input.album?.title] };
@@ -1666,9 +1672,7 @@ async function downloadAlbum(input) {
   const va = norm(input.album?.artist) === "variousartists";
   const pad = (n) => String(n ?? 0).padStart(2, "0");
   const files = list.map((t) => {
-    const max = trackMaxQuality(t);
-    const capped = max === "HI_RES_LOSSLESS" && auth.hiresCapable === false ? "LOSSLESS" : max;
-    const quality = pickQuality(plan.wanted, max, auth.hiresCapable) ?? capped;
+    const quality = qualityOrBest(plan.wanted, trackMaxQuality(t), plan.hiresCapable);
     const { ext, tag } = FILE_TIER[quality];
     // The same metadata and safeName the download writes, so the listed name is what arrives.
     const m = buildMeta(t, album, null, null, names);
