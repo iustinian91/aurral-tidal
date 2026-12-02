@@ -1302,7 +1302,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.2";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.3";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
