@@ -88,7 +88,7 @@ Aurral tries an album first for many song requests. The plugin lists the album's
 
 ### Titles and tags
 
-- Tidal's soundtrack note ("From The ViQueens Soundtrack") and its "Album Version" or "Explicit" labels are left out of TITLE and kept in SUBTITLE, unless the request has them too.
+- Tidal's soundtrack note ("From The ViQueens Soundtrack" or `From "Aliens"`) and its "Album Version" or "Explicit" labels are left out of TITLE and kept in SUBTITLE, unless the request has them too.
 - Songs get no track or disc numbers, because Aurral numbers them for the requested edition. Album tracks keep theirs.
 - MusicBrainz IDs from the request are written only into a file that's the requested recording.
 
@@ -103,6 +103,7 @@ Tidal and MusicBrainz sometimes credit the same recording differently, and Aurra
 
   A title and length alone are never enough. Upgrades use only the ISRC proof.
 - **Credit.** Such a result names the requested artist first, then Tidal's names, in the search result and in the file's tags.
+- **Several requested artists.** Aurral splits a credit only on commas and `&`, so it reads `Kane Brown with Swae Lee and Khalid` as one name. When Tidal credits every one of those names, the lengths agree within 3 seconds and the title matches (a "feat." note aside), the file's ARTIST tag carries the whole requested credit and ARTISTS lists it before Tidal's names.
 - **Lookups.** Each search sends at most one ISRC lookup, and at most 20 a minute. If AurralBrainz is slow or down, the plugin goes on without it. It always uses `data.aurral.org`, because a plugin can't read Aurral's metadata server setting.
 
 ### Various Artists

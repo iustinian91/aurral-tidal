@@ -1204,7 +1204,8 @@ const norm = (s) =>
 
 // Tidal adds "(From The ViQueens Soundtrack)" to titles MusicBrainz leaves bare, and Aurral rejects the difference.
 // Only a bracketed From … Soundtrack / Motion Picture note goes, never one naming a version.
-const NOTE = /\s*[([]\s*from\b[^()[\]]*\b(?:soundtrack|motion picture)\b[^()[\]]*[)\]]/giu;
+// So does From "<a quoted name>": Tidal titles James Horner's Aliens theme "Main Title (From "Aliens")".
+const NOTE = /\s*[([]\s*from\b(?:[^()[\]]*\b(?:soundtrack|motion picture)\b[^()[\]]*|\s*["“][^"“”()[\]]+["”]\s*)[)\]]/giu;
 const VARIANT = /\b(?:live|remix|mix|edit|version|acoustic|instrumental|demo|karaoke|remaster(?:ed)?)\b/iu;
 const stripNote = (s) => s.replace(NOTE, (g) => (VARIANT.test(g) ? g : "")).trim() || s;
 /** The notes stripNote removes, without brackets: "From The ViQueens Soundtrack". */
@@ -1308,7 +1309,7 @@ const searchApi = (ctx, params, deadline) =>
 // AurralBrainz, Aurral's daily MusicBrainz copy. It refuses requests without an Aurral/<version> User-Agent,
 // and allows 60 uncached lookups a minute per IP, shared with Aurral's own playlist imports.
 const BRAINZ = "https://data.aurral.org/v1";
-const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.4";
+const BRAINZ_UA = "Aurral/3.1.0 aurral-tidal/1.3.5";
 const BRAINZ_TIMEOUT_MS = 5000;
 const BRAINZ_TTL_MS = 60 * 60_000;
 const BRAINZ_PER_MINUTE = 20;
@@ -1449,6 +1450,21 @@ function provenCredit(t, requested) {
   return names.filter((n, i) => names.findIndex((m) => norm(m) === norm(n)) === i).join(", ");
 }
 
+// A featured-artist note ("Be Like That (feat. Swae Lee & Khalid)") on a title the request leaves bare.
+const FEAT = /\s*[([]\s*(?:feat|ft|featuring|with)\b\.?[^()[\]]*[)\]]/giu;
+/**
+ * True when the request names several artists that Aurral reads as one name ("Kane Brown with Swae Lee and Khalid"),
+ * Tidal credits every one of them, the lengths agree, and the title matches once a featured-artist note goes.
+ * Aurral then compares the file's ARTIST with the whole request, so the tags carry it.
+ */
+function creditsAll(t, track) {
+  const parts = artistParts(track.artist);
+  if (parts.length < 2 || !lengthsAgree(t, track)) return false;
+  const names = [t.artist, ...(t.artists ?? [])].map((a) => a?.name).filter(Boolean);
+  if (!parts.every((p) => names.some((n) => sameArtist(n, new Set([norm(p)]))))) return false;
+  return !!titleMatch(t, track.title) || norm(trackTitle(t).replace(FEAT, "")) === norm(track.title);
+}
+
 async function searchTracks(input) {
   const { track, upgrade } = input;
   const plan = await qualityPlan(input);
@@ -1499,7 +1515,7 @@ async function searchTracks(input) {
         albumId: t.album?.id ?? null,
         mbids: proven || matchesRequest(t, track) ? mbids : null,
         track: t.album?.id ? trackSnapshot(t) : undefined,
-        ...((proven || respelled) && { artistAs: track.artist }),
+        ...((proven || respelled || creditsAll(t, track)) && { artistAs: track.artist }),
         ...(retitled && { titleAs: track.title }),
       },
     });
